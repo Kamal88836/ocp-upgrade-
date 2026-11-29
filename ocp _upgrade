@@ -1,0 +1,130 @@
+3.5. Get Target release image digest from local mirror registry and create Target Release Image config map
+run these commands in mirror registry
+
+
+
+[root@bastion ocp-update-version]# oc adm release info -o 'jsonpath={.digest}{"\n"}' bastion.srib-lab-ocp.lan:8443/ocp4/openshift4:4.22.19-x86_64
+sha256:68e5111465b0e50a887ae2a10212517122fba44366749fb2bde8f6dd15bb49c8
+
+
+4. Upgrade the cluster
+4.1.  Pause Machine Health Check
+
+
+srib@ocp-haproxy-1:~$ oc -n openshift-machine-api annotate mhc machine-api-termination-handler cluster.x-k8s.io/paused=""
+machinehealthcheck.machine.openshift.io/machine-api-termination-handler annotate
+srib@ocp-haproxy-1:~$
+
+
+Preparing to upgrade to OpenShift Container Platform 4.22 - Red Hat Customer Portal
+
+
+
+4.2. Preparing to upgrade to OpenShift Container Platform 4.22
+
+
+oc -n openshift-config patch cm admin-acks --patch '{"data":{"ack-4.21-admissionregistration-v1beta1-api-removals-in-4.22":"true"}}' --type=merge
+
+
+4.3. Patch Cluster version based on reference of upgrade map
+
+
+srib@ocp-haproxy-1:~$ oc patch clusterversion version --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+clusterversion.config.openshift.io/version patched (no change)
+srib@ocp-haproxy-1:~$
+
+
+4.4. Upgrade the cluster
+
+
+rib@ocp-haproxy-1:~/ocp-configMNO$ oc adm upgrade --allow-explicit-upgrade --allow-upgrade-with-warnings --to-image bastion.srib-lab-ocp.lan:8443/ocp4/openshift4@sha256:883088e3e6efa7443b0ac28cd7682c2fdbda889b576edad626769bf956ac0858
+warning: The requested upgrade image is not one of the available updates. You have used --allow-explicit-upgrade for the update to proceed anyway
+warning: --allow-upgrade-with-warnings is bypassing: the cluster is experiencing an error reconciling "4.22.0":
+
+  Reason: ClusterOperatorNotAvailable
+  Message: Cluster operator insights is not available
+Requested update to release image bastion.srib-lab-ocp.lan:8443/ocp4/openshift4@sha256:883088e3e6efa7443b0ac28cd7682c2fdbda889b576edad626769bf956ac0858
+srib@ocp-haproxy-1:~/ocp-config$
+srib@ocp-haproxy-1:~/ocp-configMNO$ oc get clusterversion
+NAME      VERSION   AVAILABLE   PROGRESSING   SINCE   STATUS
+version   4.22.19   True        True          72m     Working towards 4.22.19: 109 of 880 done (12% complete), waiting up to 40 minutes on etcd, kube-apiserver
+
+
+
+
+
+# *IF* even after sometime, clusterversion is not in 'Progressing' state, then delete insights operators
+srib@ocp-haproxy-1:~/ocp-configMNO$ oc get clusterversion
+NAME      VERSION   AVAILABLE   PROGRESSING   SINCE   STATUS
+version   4.22.19   True        False         2d2h    Error while reconciling 4.22.19: the cluster operator insights is not available    =====> if this error
+srib@ocp-haproxy-1:~/ocp-configMNO$
+srib@ocp-haproxy-1:~/ocp-configMNO$
+srib@ocp-haproxy-1:~/ocp-configMNO$ oc delete deployment insights-operator -n openshift-insights
+deployment.apps "insights-operator" deleted
+srib@ocp-haproxy-1:~/ocp-configMNO$ oc delete co/insights
+clusteroperator.config.openshift.io "insights" deleted
+srib@ocp-haproxy-1:~/ocp-configMNO$
+4.5.  Operator upgradation 
+
+
+srib@ocp-haproxy-1:~/ocp-catalogMNO$
+srib@ocp-haproxy-1:~/ocp-catalogMNO$ oc patch sub sriov-network-operator-subscription -n openshift-sriov-network-operator --type=merge -p '{"spec":{"source":"cs-redhat-operator-index-v4.22"}}'
+subscription.operators.coreos.com/sriov-network-operator-subscription patched
+
+srib@ocp-haproxy-1:~/ocp-catalogMNO$ oc patch sub ptp-operator-subscription -n openshift-ptp --type=merge -p '{"spec":{"source":"cs-redhat-operator-index-v4.22"}}'
+subscription.operators.coreos.com/ptp-operator-subscription patched
+
+srib@ocp-haproxy-1:~/ocp-catalogMNO$ oc patch sub kubernetes-nmstate-operator -n openshift-nmstate  --type=merge -p '{"spec":{"source":"cs-redhat-operator-index-v4.22"}}'
+subscription.operators.coreos.com/kubernetes-nmstate-operator patched
+
+srib@ocp-haproxy-1:~/ocp-catalogMNO$ oc patch sub local-storage-operator -n openshift-local-storage  --type=merge -p '{"spec":{"source":"cs-redhat-operator-index-v4.22"}}'
+subscription.operators.coreos.com/local-storage-operator patched
+
+
+OpenShift Data Foundation Upgrade Pre-Checks
+OpenShift Data Foundation Upgrade Pre-Checks - Red Hat Customer Portal
+
+4.6.  ODF Operator upgradation 
+
+
+[root@bastion ~]# oc patch Subscription odf-operator --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription cephcsi-operator-stable-4.19-redhat-operator-index-openshift-marketplace --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription mcg-operator-stable-4.19-redhat-operator-index-openshift-marketplace --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription ocs-client-operator-stable-4.19-redhat-operator-index-openshift-marketplace  --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription odf-csi-addons-operator-stable-4.19-redhat-operator-index-openshift-marketplace  --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription ocs-operator-stable-4.19-redhat-operator-index-openshift-marketplace   --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription odf-dependencies   --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription odf-prometheus-operator-stable-4.19-redhat-operator-index-openshift-marketplace   --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription recipe-stable-4.19-redhat-operator-index-openshift-marketplace   --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+[root@bastion ~]# oc patch Subscription rook-ceph-operator-stable-4.19-redhat-operator-index-openshift-marketplace --type merge -p '{"spec": {"channel": "stable-4.22"}}'
+
+
+srib@ocp-haproxy-1:~/ocp_4_20$ oc get sub -n openshift-storage
+NAME                                                                                                 PACKAGE                             SOURCE                           CHANNEL
+cephcsi-operator                                                                                     cephcsi-operator                    cs-redhat-operator-index-v4.22   stable-4.22
+mcg-operator                                                                                         mcg-operator                        cs-redhat-operator-index-v4.22   stable-4.22
+ocs-client-operator                                                                                  ocs-client-operator                 cs-redhat-operator-index-v4.22   stable-4.22
+ocs-operator                                                                                         ocs-operator                        cs-redhat-operator-index-v4.22   stable-4.22
+odf-csi-addons-operator-stable-4.22-cs-redhat-operator-index-v4.22-openshift-marketplace             odf-csi-addons-operator             cs-redhat-operator-index-v4.22   stable-4.22
+odf-dependencies                                                                                     odf-dependencies                    cs-redhat-operator-index-v4.22   stable-4.22
+odf-external-snapshotter-operator-stable-4.22-cs-redhat-operator-index-v4.22-openshift-marketplace   odf-external-snapshotter-operator   cs-redhat-operator-index-v4.22   stable-4.22
+odf-operator                                                                                         odf-operator                        cs-redhat-operator-index-v4.22   stable-4.22
+odf-prometheus-operator-stable-4.22-cs-redhat-operator-index-v4.22-openshift-marketplace             odf-prometheus-operator             cs-redhat-operator-index-v4.22   stable-4.22
+recipe-stable-4.22-cs-redhat-operator-index-v4.22-openshift-marketplace                              recipe                              cs-redhat-operator-index-v4.22   stable-4.22
+rook-ceph-operator                                                                                   rook-ceph-operator                  cs-redhat-operator-index-v4.22   stable-4.22
+srib@ocp-haproxy-1:~/ocp_4_20$
+srib@ocp-haproxy-1:~/ocp_4_20$ oc get csv -n openshift-storage
+NAME                                              DISPLAY                            VERSION        REPLACES                                          PHASE
+cephcsi-operator.v4.22.7-rhodf                    CephCSI operator                   4.22.7-rhodf   cephcsi-operator.v4.22.6-rhodf                    Succeeded
+mcg-operator.v4.22.7-rhodf                        NooBaa Operator                    4.22.7-rhodf   mcg-operator.v4.22.6-rhodf                        Succeeded
+ocs-client-operator.v4.22.7-rhodf                 OpenShift Data Foundation Client   4.22.7-rhodf   ocs-client-operator.v4.22.6-rhodf                 Succeeded
+ocs-operator.v4.22.7-rhodf                        OpenShift Container Storage        4.22.7-rhodf   ocs-operator.v4.22.6-rhodf                        Succeeded
+odf-csi-addons-operator.v4.22.7-rhodf             CSI Addons                         4.22.7-rhodf   odf-csi-addons-operator.v4.22.6-rhodf             Succeeded
+odf-dependencies.v4.22.7-rhodf                    Data Foundation Dependencies       4.22.7-rhodf   odf-dependencies.v4.22.6-rhodf                    Succeeded
+odf-external-snapshotter-operator.v4.22.7-rhodf   Snapshot Controller                4.22.7-rhodf   odf-external-snapshotter-operator.v4.22.6-rhodf   Succeeded
+odf-operator.v4.22.7-rhodf                        OpenShift Data Foundation          4.22.7-rhodf   odf-operator.v4.22.6-rhodf                        Succeeded
+odf-prometheus-operator.v4.22.7-rhodf             Prometheus Operator                4.22.7-rhodf   odf-prometheus-operator.v4.22.6-rhodf             Succeeded
+recipe.v4.22.7-rhodf                              Recipe                             4.22.7-rhodf   recipe.v4.22.6-rhodf                              Succeeded
+rook-ceph-operator.v4.22.7-rhodf                  Rook-Ceph                          4.22.7-rhodf   rook-ceph-operator.v4.22.6-rhodf                  Succeeded
+srib@ocp-haproxy-1:~/ocp_4_20$
+
