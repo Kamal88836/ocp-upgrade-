@@ -1,0 +1,29 @@
+Worker1 is still on its old version, since it hasn't been upgraded yet. Your SSH login banner already showed it: **OpenShift 4.20**, RHCOS `9.6.20260504-0`.
+
+To see more detail, run these on worker1:
+
+```
+cat /etc/os-release | grep -E "OPENSHIFT_VERSION|OSTREE_VERSION|^VERSION="
+kubelet --version
+rpm-ostree status
+```
+
+- `/etc/os-release` shows the OpenShift minor version and the RHCOS build.
+- `kubelet --version` shows the Kubernetes version (4.20 should report v1.33.x, against v1.35.8 on your upgraded nodes).
+- `rpm-ostree status` shows the OS image currently booted (marked with `●`) and the previous one kept for rollback, so you can also see what the node ran before its last update.
+
+To get the exact 4.20.z release, match the RHCOS build against the release it shipped in. From the bastion:
+
+```
+oc adm release info 4.20.<z> -o jsonpath='{.displayVersions.machine-os.Version}'
+```
+
+Try the 4.20.z version your cluster was on before the upgrade, which you can find with:
+
+```
+oc get clusterversion version -o jsonpath='{range .status.history[*]}{.version}{"\t"}{.state}{"\t"}{.completionTime}{"\n"}{end}'
+```
+
+That lists every version the cluster has gone through. Worker1 will be on whichever one was current when you shut it down.
+
+Once worker1 rejoins and the MCO upgrades it, `oc get nodes` will show it at v1.35.8 like the others.
