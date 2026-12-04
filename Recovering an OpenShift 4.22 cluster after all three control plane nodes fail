@@ -1,0 +1,151 @@
+SOP: Recovering an OpenShift 4.22 cluster after all three control plane nodes fail (restore from etcd backup)
+1. Purpose and scope
+This procedure restores an OpenShift Container Platform 4.22 cluster to an earlier state from an etcd backup, after etcd on all three control plane nodes is corrupted or lost.
+
+It applies when all of the following are true:
+
+The cluster has three control plane nodes (a standard highly available cluster).
+At least one control plane node still boots and can be reached over SSH. That node becomes the recovery host.
+You have an etcd backup directory made with cluster-backup.sh, taken from the same z-stream release the cluster runs now (for example, a 4.22.3 cluster needs a backup taken on 4.22.3).
+It does not apply in these cases:
+
+Situation	Use this instead
+The nodes boot and the etcd data on at least one of them is intact, but etcd has no quorum	sudo -E /usr/local/bin/quorum-restore.sh on that node. It needs no backup and loses no data
+The API server still answers oc commands	Do not restore. etcd is available, and a restore would damage a working cluster
+No control plane node boots at all	Reinstall the cluster, then restore applications from application backups (for example OADP)
+Single-node OpenShift, or a two-node cluster with fencing	The dedicated procedures in the Red Hat documentation
+2. What to expect
+This is a last resort. Red Hat describes restoring to an earlier state as a destructive and destabilizing action. Use it only when the API cannot be recovered any other way.
+Data loss window: the cluster returns to its state at the time of the backup. Everything created or changed after the backup is lost, and controllers and Operators see a history that conflicts with what they did since then.
+Persistent storage: volume contents live outside etcd and are not rolled back. After the restore, some pods may reference volumes that were deleted, re-created or attached elsewhere since the backup, and those need manual repair.
+Duration: the API returns a few minutes after the restore script finishes. Full control plane recovery can take 15 minutes or more.
+3. Prerequisites
+Item	Why it is needed
+SSH access as core to every control plane node	The API is down, so all early steps run on the hosts. Once the restore starts, SSH is the only way in
+The backup directory containing both snapshot_<timestamp>.db and static_kuberesources_<timestamp>.tar.gz from the same backup run	The snapshot holds the etcd data. The second file holds the static pod resources, including the encryption keys needed to read encrypted etcd data
+A certificate-based kubeconfig with cluster-admin, such as the one created at installation	Login through OAuth does not work until the cluster has recovered, so token-based logins fail
+A second copy of the backup stored off the cluster	Protects the backup if a step goes wrong
+Approved change or incident ticket, and notice to application teams	The restore rolls cluster state back
+4. Procedure
+Step 1: Confirm that a restore is really needed
+From your workstation:
+
+export KUBECONFIG=<path_to_installer_kubeconfig>
+oc get nodes
+Why: if this returns node data, etcd is working and you must not restore. Continue only if the API does not answer.
+
+On each control plane node:
+
+ssh core@<control_plane_node>
+sudo crictl ps -a | grep -E 'etcd|kube-apiserver'
+sudo crictl logs <etcd_container_id> 2>&1 | tail -50
+sudo journalctl -u kubelet --since "1 hour ago" | tail -50
+df -h /var/lib/etcd
+Why: these show whether etcd is actually corrupted or is failing for a simpler reason, such as a full disk, a stopped kubelet or expired certificates. A restore does not fix those, and it costs you data. They also tell you whether any node still has healthy etcd data, in which case quorum-restore.sh is the better tool.
+
+Step 2: Choose the recovery host
+Pick one control plane node that boots cleanly, has free disk space and can be reached over SSH. All restore commands run on this node.
+
+Why: the restore rebuilds etcd as a single-member cluster on one node. The etcd Operator then extends it to the other control plane nodes.
+
+Step 3: Open an SSH session to every control plane node
+ssh core@<control_plane_node_1>
+ssh core@<control_plane_node_2>
+ssh core@<control_plane_node_3>
+Keep each session open in its own terminal.
+
+Why: the API server becomes unreachable once the restore starts, so oc debug node cannot be used to reach the hosts. If you have no SSH access at that point, you cannot finish the procedure.
+
+Step 4: Stop etcd on the two non-recovery nodes
+On each of the two control plane nodes that are not the recovery host:
+
+sudo -E /usr/local/bin/disable-etcd.sh
+Why: this shuts down the etcd static pod on that node. If the old members were left running, they could form a quorum between themselves and keep serving the old, damaged state alongside the restored one, giving two conflicting clusters. In a three-node cluster, etcd must be stopped on two hosts. You do not run it on the recovery host, because the restore script stops the pods there itself.
+
+sudo -E keeps your environment variables. If the cluster uses a cluster-wide proxy, export HTTP_PROXY, HTTPS_PROXY and NO_PROXY first so the scripts can pull the images they need.
+
+Step 5: Copy the backup to the recovery host
+From the machine that holds the backup:
+
+scp -r <etcd_backup_directory> core@<recovery_host>:/home/core/
+On the recovery host:
+
+ls -l /home/core/<etcd_backup_directory>
+Why: the restore script reads the backup from local disk. The listing confirms that both files are present and come from the same backup run. Mixing files from different runs can leave etcd data that cannot be decrypted.
+
+Step 6: Run the restore on the recovery host
+sudo -E /usr/local/bin/cluster-restore.sh /home/core/<etcd_backup_directory>
+Why: this script does the actual restore. It stops the control plane static pods on the recovery host, moves the existing etcd data aside, restores the snapshot into a new single-member etcd cluster, restores the static pod resources from the backup, and starts the pods again. Using the supported script, not hand-run etcdctl commands, keeps the restore consistent with what the etcd Operator expects.
+
+When the script finishes, exit the SSH session on the recovery host.
+
+Step 7: Wait for the API, then turn off the etcd quorum guard
+From your workstation:
+
+oc get nodes
+Repeat until it answers. Then run:
+
+oc patch etcd/cluster --type=merge -p '{"spec": {"unsupportedConfigOverrides": {"useUnsupportedUnsafeNonHANonProductionUnstableEtcd": true}}}'
+Why: etcd now has one member, which the etcd Operator normally treats as unsafe and refuses to roll out changes for. Turning the quorum guard off temporarily lets the Operator redeploy etcd and add the other two control plane nodes back as members.
+
+Step 8: Monitor the control plane recovery
+oc adm wait-for-stable-cluster
+Why: this waits until the cluster Operators stop progressing and report stable. It can take 15 minutes or more. During this time the etcd Operator scales etcd back to three members and the other control plane components roll out new revisions.
+
+Step 9: Turn the quorum guard back on
+oc patch etcd/cluster --type=merge -p '{"spec": {"unsupportedConfigOverrides": null}}'
+Why: the override is unsupported for normal operation. Leaving it on removes the protection that stops etcd from being disrupted when it is one failure away from losing quorum.
+
+5. Post-recovery verification
+oc get nodes
+oc get clusteroperators
+oc get pods -n openshift-etcd -l k8s-app=etcd
+Why: all nodes should be Ready, every cluster Operator should be Available and not Degraded, and there should be three running etcd pods.
+
+Check etcd membership and health:
+
+oc rsh -n openshift-etcd -c etcdctl etcd-<control_plane_node_name>
+etcdctl member list -w table
+etcdctl endpoint health --cluster
+exit
+Why: this confirms that three members have joined and each one is healthy, so the cluster can again survive the loss of one control plane node.
+
+If any node stays NotReady, check for pending certificate requests:
+
+oc get csr
+oc adm certificate approve <csr_name>
+Why: after a rollback, a node’s kubelet certificate may no longer match what the cluster has on record, so the node requests a new one. Review each request before approving it, and approve only requests that come from your own nodes.
+
+Then check workloads:
+
+oc get pods --all-namespaces | grep -v -E 'Running|Completed'
+oc get pv
+oc get pvc --all-namespaces | grep -v Bound
+Why: these show pods and volumes left inconsistent by the rollback. Ask application owners to validate their services and to redeploy anything created after the backup time.
+
+6. Take a fresh backup
+oc debug --as-root node/<control_plane_node_name>
+chroot /host
+/usr/local/bin/cluster-backup.sh /home/core/assets/backup
+Why: the old backup no longer matches the cluster. Run the script once, on one control plane node only, then copy both files it creates to storage outside the cluster.
+
+7. Troubleshooting
+Symptom	Action	Why
+etcd pods do not roll out to the other control plane nodes	oc patch etcd cluster -p='{"spec": {"forceRedeploymentReason": "recovery-'"$(date --rfc-3339=ns )"'"}}' --type=merge	Forces the etcd Operator to start a new rollout when it has not noticed that one is needed
+oc reports authentication errors after the restore	Use the certificate-based kubeconfig from installation	OAuth and its tokens are not available until the cluster has recovered
+A non-recovery control plane node cannot rejoin, or its OS is damaged	Delete and re-create that control plane machine, one node at a time, following “Replacing an unhealthy etcd member”	The restored etcd on the recovery host is the source of truth. Other members are rebuilt from it
+cluster-restore.sh fails	Read the script output, fix the cause (wrong path, missing file, backup from a different release), and run it again from a clean copy of the backup	The script moves the old data aside before restoring, so a failed run can be repeated
+The restore finishes but the etcd cluster Operator stays in an error state	Collect oc get co etcd -o yaml and the etcd Operator logs, then open a Red Hat support case	A stalled restore of this kind was reported against 4.22 and is recorded as resolved. Support can confirm whether your z-stream release has the fix
+Do not delete the old etcd data that the script moved aside until the cluster has been stable for several days and the root cause is understood.
+
+8. If a non-recovery node’s hardware or OS is lost
+Complete Steps 1 to 9 using the surviving node as the recovery host.
+Delete the node object for the lost node: oc delete node <node_name>.
+Re-create the control plane machine. On installer-provisioned infrastructure with a control plane machine set, deleting the machine triggers a replacement. On user-provisioned or bare-metal infrastructure, reinstall the node and approve its CSRs.
+Run oc adm wait-for-stable-cluster and repeat for the next node.
+Why: replacing one node at a time keeps etcd quorum while each new member copies the data. Deleting the old node object first avoids conflicts when the reinstalled node registers.
+
+References
+Red Hat OpenShift Container Platform 4.22, Backup and restore: “Restoring to an earlier cluster state” (for more than one node)
+Red Hat OpenShift Container Platform 4.22, Backup and restore: “About disaster recovery” and “Restoring etcd quorum for high availability clusters”
+Red Hat OpenShift Container Platform 4.22, etcd: “Backing up etcd” and “Replacing an unhealthy etcd member”
