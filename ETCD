@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+#
+# etcd_backup.sh
+# Runs the OpenShift etcd backup on every control-plane node over SSH, names
+# each backup with the node name and a timestamp, and copies it to this
+# machine (and optionally on to the HAProxy node).
+#
+# Usage:
+#   ./etcd_backup.sh [-d backup_dir] [-p haproxy_host] [-u ssh_user] [-k ssh_key]
+#
+# Prerequisites:
+#   - oc logged in (only used to discover the control-plane nodes)
+#   - SSH access to the control-plane nodes as a user with passwordless sudo
+#     (default: core)
+#   - etcd backup script on the masters (default: /usr/local/bin/cluster-backup.sh)
+
+set -euo pipefail
+
+# ---------- Defaults (override via flags or env vars) ----------
+BACKUP_SCRIPT="${BACKUP_SCRIPT:-/usr/local/bin/cluster-backup.sh}"
+REMOTE_BACKUP_DIR="${REMOTE_BACKUP_DIR:-/home/core/etcd-backups}"
+LOCAL_BACKUP_DIR="${LOCAL_BACKUP_DIR:-/tmp}"
+HAPROXY_HOST="${HAPROXY_HOST:-}"
+SSH_USER="${SSH_USER:-core}"
+SSH_KEY="${SSH_KEY:-}"
+LABEL_SELECTOR="node-role.kubernetes.io/master="
+
+usage() {
+  sed -n '3,15p' "$0"
+  exit 1
+}
+
+while getopts ":d:p:u:k:h" opt; do
+  case $opt in
+    d) LOCAL_BACKUP_DIR="$OPTARG" ;;
+    p) HAPROXY_HOST="$OPTARG" ;;
+    u) SSH_USER="$OPTARG" ;;
+    k) SSH_KEY="$OPTARG" ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+
+# User for the optional HAProxy push; defaults to the node SSH user.
+HAPROXY_USER="${HAPROXY_USER:-$SSH_USER}"
+
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+[[ -n "$SSH_KEY" ]] && SSH_OPTS+=(-i "$SSH_KEY")
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+# Run a command on the node currently being backed up.
+node_ssh() { ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODE_ADDR}" "$@"; }
+
+# Remove the on-node copy; runs when a node's backup ends, pass or fail.
+cleanup() {
+  node_ssh "sudo rm -rf '${REMOTE_DIR}'" >/dev/null 2>&1 \
+    || log "WARN: could not clean up ${REMOTE_DIR} on ${TARGET_NODE}"
+}
+
+# ---------- Back up one control-plane node ----------
+# Called in a subshell with 'set -e', so any failing step aborts this node
+# only and the main loop moves on to the next one.
+backup_node() {
+  TARGET_NODE="$1"
+
+  local ready
+  ready=$(oc get node "$TARGET_NODE" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
+  [[ "$ready" == "True" ]] || { log "ERROR: $TARGET_NODE is not Ready, skipping"; return 1; }
+
+  # Dual-stack nodes report several InternalIPs; keep the IPv4 one.
+  # Fall back to the node name if no IPv4 address is reported.
+  NODE_ADDR=$(oc get node "$TARGET_NODE" \
+    -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' \
+    | tr ' ' '\n' | grep -m1 '\.' || true)
+  NODE_ADDR="${NODE_ADDR:-$TARGET_NODE}"
+  log "Node: $TARGET_NODE ($NODE_ADDR)"
+
+  node_ssh true || { log "ERROR: cannot SSH to ${SSH_USER}@${NODE_ADDR}"; return 1; }
+  node_ssh "sudo -n true" || { log "ERROR: ${SSH_USER} has no passwordless sudo on ${NODE_ADDR}"; return 1; }
+
+  BACKUP_NAME="etcd_backup_${TARGET_NODE}_${TIMESTAMP}"
+  REMOTE_DIR="${REMOTE_BACKUP_DIR}/${BACKUP_NAME}"
+  trap cleanup EXIT
+
+  log "Running etcd backup on $TARGET_NODE -> $REMOTE_DIR"
+  node_ssh "sudo mkdir -p '${REMOTE_DIR}' && sudo '${BACKUP_SCRIPT}' '${REMOTE_DIR}'"
+
+  # The backup files are root-owned (snapshot is mode 0600), so stream them
+  # through 'sudo tar' instead of scp, which would run as the unprivileged user.
+  local local_dest="${LOCAL_BACKUP_DIR}/${BACKUP_NAME}"
+  mkdir -p "$local_dest"
+  log "Copying backup from ${NODE_ADDR} to ${local_dest}"
+  node_ssh "sudo tar -C '${REMOTE_DIR}' -cf - ." | tar -C "$local_dest" -xf -
+
+  # Verify the local copy
+  local snapshot
+  snapshot=$(find "$local_dest" -maxdepth 1 -name 'snapshot_*.db' -size +0 | head -n1)
+  [[ -n "$snapshot" ]] || { log "ERROR: no snapshot .db file found in ${local_dest}"; return 1; }
+  log "Local copy OK: $(du -sh "$local_dest" | cut -f1) in ${local_dest}"
+
+  # Optionally push to HAProxy node
+  if [[ -n "$HAPROXY_HOST" ]]; then
+    log "Copying backup to HAProxy host ${HAPROXY_HOST}"
+    ssh "${SSH_OPTS[@]}" "${HAPROXY_USER}@${HAPROXY_HOST}" "mkdir -p '${LOCAL_BACKUP_DIR}'"
+    scp -r "${SSH_OPTS[@]}" "$local_dest" "${HAPROXY_USER}@${HAPROXY_HOST}:${LOCAL_BACKUP_DIR}/"
+    log "Backup available on HAProxy at ${LOCAL_BACKUP_DIR}/${BACKUP_NAME}"
+  fi
+}
+
+# ---------- Preflight checks ----------
+command -v oc >/dev/null 2>&1 || { log "ERROR: oc not found in PATH"; exit 1; }
+oc whoami >/dev/null 2>&1 || { log "ERROR: not logged in to the cluster (run 'oc login')"; exit 1; }
+
+# ---------- Discover control-plane nodes ----------
+mapfile -t MASTER_NODES < <(oc get nodes -l "$LABEL_SELECTOR" \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+
+if [[ ${#MASTER_NODES[@]} -eq 0 ]]; then
+  log "ERROR: no control-plane nodes found"
+  exit 1
+fi
+log "Found ${#MASTER_NODES[@]} control-plane node(s): ${MASTER_NODES[*]}"
+
+# ---------- Back up each node, one at a time ----------
+TIMESTAMP=$(date '+%Y%m%d_%H%M%S')   # shared, so one run's backups group together
+SUCCEEDED=()
+FAILED=()
+
+for node in "${MASTER_NODES[@]}"; do
+  echo "# ---------- ${node} ----------"
+  set +e
+  ( set -e; backup_node "$node" )
+  rc=$?
+  set -e
+  if [[ $rc -eq 0 ]]; then
+    SUCCEEDED+=("$node")
+  else
+    log "ERROR: backup failed on ${node}"
+    FAILED+=("$node")
+  fi
+done
+
+# ---------- Summary ----------
+echo "# ---------- Summary ----------"
+log "Succeeded (${#SUCCEEDED[@]}): ${SUCCEEDED[*]:-none}"
+log "Failed    (${#FAILED[@]}): ${FAILED[*]:-none}"
+log "Backups are in ${LOCAL_BACKUP_DIR}/etcd_backup_<node>_${TIMESTAMP}"
+
+[[ ${#FAILED[@]} -eq 0 ]] || exit 1
+log "Done."
